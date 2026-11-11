@@ -1,8 +1,8 @@
 /*
- * linux_shell/main.c — Hardened GTK4 + WebKitGTK 6.0 native Wayland/Linux desktop shell for Folio.
+ * linux_shell/main.c — Hardened GTK3 + WebKitGTK 4.1 native Wayland/Linux desktop shell for Folio.
  * Serves FOLIO_UI_ROOT over custom `folio://localhost/` scheme (instant cold paint + stable WebKit origin),
  * spawns folio-locald with PDEATHSIG + ephemeral CSPRNG token and full XDG/Nix environment allowlist,
- * wires native GtkFileDialog folder/file pickers + GtkGestureZoom touchpad pinch + single-instance CLI open,
+ * wires native GtkFileChooserDialog folder/file pickers + touchpad pinch + single-instance CLI open,
  * pauses animations when unfocused, injects top-frame-only window.__FOLIO_DESKTOP__, and confines navigation.
  */
 #define _GNU_SOURCE
@@ -25,7 +25,7 @@
 #if defined(FOLIO_HAS_WEBKITGTK)
 #include <glib-unix.h>
 #include <gtk/gtk.h>
-#include <webkit/webkit.h>
+#include <webkit2/webkit2.h>
 #endif
 
 static int parse_valid_port(const char *s, unsigned *out_port) {
@@ -193,15 +193,6 @@ static char *build_init_script(unsigned port, const char *token) {
     static const char tmpl[] =
         "(() => {\n"
         "  if (document.documentElement) document.documentElement.dataset.platform = 'linux';\n"
-        "  let sup = false;\n"
-        "  const isSup = (e) => e.key === 'Meta' || e.key === 'Super' || e.code === 'MetaLeft' || e.code === 'MetaRight' || e.code === 'OSLeft' || e.code === 'OSRight';\n"
-        "  window.addEventListener('keydown', (e) => { if (isSup(e)) sup = true; }, true);\n"
-        "  window.addEventListener('keyup', (e) => { if (isSup(e)) sup = false; }, true);\n"
-        "  window.addEventListener('blur', () => { sup = false; }, true);\n"
-        "  for (const P of [KeyboardEvent.prototype, MouseEvent.prototype]) {\n"
-        "    const d = Object.getOwnPropertyDescriptor(P, 'metaKey');\n"
-        "    if (d?.get) Object.defineProperty(P, 'metaKey', { configurable: true, enumerable: true, get() { return d.get.call(this) || ((sup || !!this.getModifierState?.('Super')) && !this.ctrlKey); } });\n"
-        "  }\n"
         "  const _fetch = window.fetch.bind(window), _jsonStringify = JSON.stringify;\n"
         "  const FOLIO_LOCALD_BASE = \"http://127.0.0.1:%u\", FOLIO_LOCALD_URL = FOLIO_LOCALD_BASE + \"/__folio_rpc\", FOLIO_EVENTS_URL = FOLIO_LOCALD_BASE + \"/__folio_events\", FOLIO_TOKEN = %s;\n"
         "  class Channel { constructor() { this.onmessage = () => {}; } }\n"
@@ -401,7 +392,7 @@ static void resolve_pick_js(WebKitWebView *wv, int req_id, const char *path_or_n
     if (!path_or_null) {
         char js[96];
         snprintf(js, sizeof(js), "window.__FOLIO_NATIVE_RESOLVE__&&window.__FOLIO_NATIVE_RESOLVE__(%d,null)", req_id);
-        webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
+        webkit_web_view_run_javascript(wv, js, NULL, NULL, NULL);
         return;
     }
     char *esc = json_escape_string(path_or_null);
@@ -410,31 +401,40 @@ static void resolve_pick_js(WebKitWebView *wv, int req_id, const char *path_or_n
     char *js = malloc(need);
     if (js) {
         snprintf(js, need, "window.__FOLIO_NATIVE_RESOLVE__&&window.__FOLIO_NATIVE_RESOLVE__(%d,%s)", req_id, esc);
-        webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
+        webkit_web_view_run_javascript(wv, js, NULL, NULL, NULL);
         free(js);
     }
     free(esc);
 }
 
-static void on_file_dialog_done(GObject *src, GAsyncResult *res, gpointer ud) {
+static void on_file_dialog_response(GtkDialog *dialog, gint response_id, gpointer ud) {
     PickCtx *pctx = (PickCtx *)ud;
-    GFile *file = pctx->is_folder
-        ? gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(src), res, NULL)
-        : gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-    char *path = file ? g_file_get_path(file) : NULL;
+    char *path = NULL;
+    if (response_id == GTK_RESPONSE_ACCEPT) {
+        if (pctx->is_folder) {
+            path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        } else {
+            path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        }
+    }
     resolve_pick_js(pctx->wv, pctx->req_id, path);
     if (path) g_free(path);
-    if (file) g_object_unref(file);
+    gtk_widget_destroy(GTK_WIDGET(dialog));
     g_object_unref(pctx->wv);
     free(pctx);
 }
 
-static void on_native_msg(WebKitUserContentManager *ucm, JSCValue *val, gpointer ud) {
+static void on_native_msg(WebKitUserContentManager *ucm, WebKitJavascriptResult *res, gpointer ud) {
     (void)ucm;
     ShellCtx *sctx = (ShellCtx *)ud;
-    if (!sctx || !sctx->wv || !val) return;
+    if (!sctx || !sctx->wv || !res) return;
+    
+    JSCValue *val = webkit_javascript_result_get_js_value(res);
+    if (!val) return;
+    
     char *raw = jsc_value_to_string(val);
     if (!raw) return;
+    
     int req_id = 0;
     const char *id_pos = strstr(raw, "\"id\":");
     if (id_pos) req_id = atoi(id_pos + 5);
@@ -442,31 +442,30 @@ static void on_native_msg(WebKitUserContentManager *ucm, JSCValue *val, gpointer
     g_free(raw);
     if (req_id <= 0) return;
 
-    GtkFileDialog *dlg = gtk_file_dialog_new();
-    gtk_file_dialog_set_modal(dlg, TRUE);
-    gtk_file_dialog_set_title(dlg, is_folder ? "Mount Markdown Folder" : "Open Markdown Note");
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        is_folder ? "Mount Markdown Folder" : "Open Markdown Note",
+        sctx->win,
+        is_folder ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        is_folder ? "_Select" : "_Open", GTK_RESPONSE_ACCEPT,
+        NULL);
 
-    PickCtx *pctx = calloc(1, sizeof(PickCtx));
-    if (!pctx) { g_object_unref(dlg); return; }
-    pctx->wv = g_object_ref(sctx->wv);
-    pctx->req_id = req_id;
-    pctx->is_folder = is_folder;
-
-    if (is_folder) {
-        gtk_file_dialog_select_folder(dlg, sctx->win, NULL, on_file_dialog_done, pctx);
-    } else {
+    if (!is_folder) {
         GtkFileFilter *md_filter = gtk_file_filter_new();
         gtk_file_filter_set_name(md_filter, "Markdown Notes (*.md)");
         gtk_file_filter_add_pattern(md_filter, "*.md");
         gtk_file_filter_add_pattern(md_filter, "*.markdown");
-        GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
-        g_list_store_append(filters, md_filter);
-        gtk_file_dialog_set_filters(dlg, G_LIST_MODEL(filters));
-        g_object_unref(md_filter);
-        g_object_unref(filters);
-        gtk_file_dialog_open(dlg, sctx->win, NULL, on_file_dialog_done, pctx);
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), md_filter);
     }
-    g_object_unref(dlg);
+
+    PickCtx *pctx = calloc(1, sizeof(PickCtx));
+    if (!pctx) { gtk_widget_destroy(dialog); return; }
+    pctx->wv = g_object_ref(sctx->wv);
+    pctx->req_id = req_id;
+    pctx->is_folder = is_folder;
+
+    g_signal_connect(dialog, "response", G_CALLBACK(on_file_dialog_response), pctx);
+    gtk_widget_show_all(dialog);
 }
 
 static gboolean on_ipc_accept(gint fd, GIOCondition cond, gpointer ud) {
@@ -485,7 +484,7 @@ static gboolean on_ipc_accept(gint fd, GIOCondition cond, gpointer ud) {
             char *js = malloc(need);
             if (js) {
                 snprintf(js, need, "window.__FOLIO_EMIT__&&window.__FOLIO_EMIT__('app:open-target',{target:%s})", esc);
-                webkit_web_view_evaluate_javascript(sctx->wv, js, -1, NULL, NULL, NULL, NULL, NULL);
+                webkit_web_view_run_javascript(sctx->wv, js, NULL, NULL, NULL);
                 free(js);
             }
             free(esc);
@@ -495,32 +494,33 @@ static gboolean on_ipc_accept(gint fd, GIOCondition cond, gpointer ud) {
     return G_SOURCE_CONTINUE;
 }
 
-static void emit_zoom(GtkGesture *g, int ph, double scale, WebKitWebView *wv) {
-    double cx = 0, cy = 0;
-    gtk_gesture_get_bounding_box_center(g, &cx, &cy);
-    char js[160];
-    snprintf(js, sizeof(js), "window.__FOLIO_PINCH__&&window.__FOLIO_PINCH__(%d,%ld,%ld,%ld,0,0)",
-             ph, (long)(cx * 16.0), (long)(cy * 16.0), (long)(scale * 10000.0));
-    webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
-}
-
-static void on_zoom_begin(GtkGesture *g, GdkEventSequence *s, gpointer ud) {
-    (void)s;
-    emit_zoom(g, 0, 1.0, WEBKIT_WEB_VIEW(ud));
-}
-
-static void on_zoom_scale(GtkGestureZoom *z, double sc, gpointer ud) {
-    emit_zoom(GTK_GESTURE(z), 1, sc, WEBKIT_WEB_VIEW(ud));
+static gboolean on_wv_event(GtkWidget *wv, GdkEvent *ev, gpointer ud) {
+    (void)ud;
+    guint *st = (ev->type == GDK_KEY_PRESS || ev->type == GDK_KEY_RELEASE) ? &ev->key.state :
+                (ev->type == GDK_BUTTON_PRESS || ev->type == GDK_BUTTON_RELEASE) ? &ev->button.state :
+                (ev->type == GDK_SCROLL) ? &ev->scroll.state : NULL;
+    if (st && (*st & (GDK_SUPER_MASK | GDK_MOD4_MASK | GDK_HYPER_MASK)) && !(*st & GDK_CONTROL_MASK)) {
+        *st |= GDK_META_MASK;
+    }
+    if (ev->type != GDK_TOUCHPAD_PINCH) return FALSE;
+    const GdkEventTouchpadPinch *p = &ev->touchpad_pinch;
+    if (p->phase == GDK_TOUCHPAD_GESTURE_PHASE_BEGIN || p->phase == GDK_TOUCHPAD_GESTURE_PHASE_UPDATE) {
+        char js[160];
+        snprintf(js, sizeof(js), "window.__FOLIO_PINCH__&&window.__FOLIO_PINCH__(%d,%ld,%ld,%ld,%ld,%ld)",
+            (int)p->phase, (long)(p->x * 16.0), (long)(p->y * 16.0), (long)(p->scale * 10000.0), (long)(p->dx * 16.0), (long)(p->dy * 16.0));
+        webkit_web_view_run_javascript(WEBKIT_WEB_VIEW(wv), js, NULL, NULL, NULL);
+    }
+    return TRUE;
 }
 
 static void on_win_active(GObject *w, GParamSpec *p, gpointer ud) {
     (void)p;
     gboolean act = gtk_window_is_active(GTK_WINDOW(w));
-    webkit_web_view_evaluate_javascript(
+    webkit_web_view_run_javascript(
         WEBKIT_WEB_VIEW(ud),
         act ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true')"
             : "document.documentElement&&(document.documentElement.dataset.windowFocused='false')",
-        -1, NULL, NULL, NULL, NULL, NULL);
+        NULL, NULL, NULL);
 }
 
 static gboolean on_decide_policy(WebKitWebView *wv, WebKitPolicyDecision *dec, WebKitPolicyDecisionType dtype, gpointer ud) {
@@ -534,17 +534,6 @@ static gboolean on_decide_policy(WebKitWebView *wv, WebKitPolicyDecision *dec, W
         }
     }
     return FALSE;
-}
-
-static gboolean on_close_req(GtkWindow *w, gpointer ud) {
-    (void)w;
-    g_main_loop_quit((GMainLoop *)ud);
-    return FALSE;
-}
-
-static gboolean on_quit_sig(gpointer ud) {
-    g_main_loop_quit((GMainLoop *)ud);
-    return G_SOURCE_REMOVE;
 }
 #endif
 
@@ -638,7 +627,7 @@ int main(int argc, char **argv) {
             "FOLIO_STATE_DIR", "FOLIO_UI_ROOT", "FOLIO_DEFAULT_NOTES_DIR", "FOLIO_NOTES_DIRS",
             "FOLIO_SECRETS_DIR", "FOLIO_SECRET_HELPER", "FOLIO_THEME_MODE",
             "FOLIO_HINDSIGHT_URL", "FOLIO_DEFAULT_BANK", "FOLIO_SYNC_BANK",
-            "FOLIO_INITIAL_QUERY", "FOLIO_HINDSIGHT_READONLY",
+            "FOLIO_INITIAL_QUERY", "FOLIO_HINDSIGHT_READONLY", "FOLIO_DEBUG_RPC",
             "FOLIO_ORBROUTER_URL", "FOLIO_ORBROUTER_API_KEY", "FOLIO_ORBROUTER_KEY_FILE",
             "ORBROUTER_API_KEY", "ORB_API_URL", "ORB_STATE_DIR",
             "HINDSIGHT_API_URL", "HINDSIGHT_BASE_URL", "HINDSIGHT_BANK_ID", "HINDSIGHT_API_KEY", "HINDSIGHT_API_KEY_FILE",
@@ -669,39 +658,50 @@ int main(int argc, char **argv) {
 #if defined(FOLIO_HAS_WEBKITGTK)
     g_set_prgname("folio");
     g_setenv("GTK_USE_PORTAL", "1", FALSE);
-    gtk_init();
+    gtk_init(&argc, &argv);
 
-    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
-    g_unix_signal_add(SIGTERM, on_quit_sig, loop);
-    g_unix_signal_add(SIGINT, on_quit_sig, loop);
-    g_unix_signal_add(SIGHUP, on_quit_sig, loop);
-
-    GtkCssProvider *glass = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(glass,
-        "window, window.background { background-color: rgba(0,0,0,0); background-image: none; }");
-    if (gdk_display_get_default()) {
-        gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-            GTK_STYLE_PROVIDER(glass), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    GtkSettings *gs = gtk_settings_get_default();
+    gint xft_dpi = -1;
+    if (gs) {
+        g_object_get(gs, "gtk-xft-dpi", &xft_dpi, NULL);
+        if (xft_dpi <= 0) g_object_set(gs, "gtk-xft-dpi", 96 * 1024, NULL);
     }
-    g_object_unref(glass);
 
-    GtkWidget *win = gtk_window_new();
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GdkScreen *scr = gtk_widget_get_screen(win);
+    if (scr && gdk_screen_get_resolution(scr) <= 0.0) {
+        gdk_screen_set_resolution(scr, 96.0);
+    }
+
+    GdkVisual *rgba = (scr && gdk_screen_is_composited(scr)) ? gdk_screen_get_rgba_visual(scr) : NULL;
+    if (rgba) {
+        gtk_widget_set_visual(win, rgba);
+        gtk_widget_set_app_paintable(win, TRUE);
+        GtkCssProvider *glass = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(glass,
+            "window, window.background { background-color: rgba(0,0,0,0); background-image: none; }",
+            -1, NULL);
+        gtk_style_context_add_provider_for_screen(scr, GTK_STYLE_PROVIDER(glass), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref(glass);
+    }
+
     gtk_window_set_default_icon_name("folio");
     gtk_window_set_title(GTK_WINDOW(win), "Folio");
     gtk_window_set_default_size(GTK_WINDOW(win), 1470, 923);
-    gtk_widget_set_size_request(win, 720, 480);
-    g_signal_connect(win, "close-request", G_CALLBACK(on_close_req), loop);
+    GdkGeometry geom = { .min_width = 720, .min_height = 480 };
+    gtk_window_set_geometry_hints(GTK_WINDOW(win), NULL, &geom, GDK_HINT_MIN_SIZE);
+    g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
     WebKitMemoryPressureSettings *mps = webkit_memory_pressure_settings_new();
     webkit_memory_pressure_settings_set_memory_limit(mps, 512);
     webkit_memory_pressure_settings_set_conservative_threshold(mps, 0.35);
     webkit_memory_pressure_settings_set_strict_threshold(mps, 0.60);
     webkit_memory_pressure_settings_set_kill_threshold(mps, 0.0);
-    webkit_network_session_set_memory_pressure_settings(mps);
-    webkit_memory_pressure_settings_free(mps);
+    webkit_website_data_manager_set_memory_pressure_settings(mps);
 
-    WebKitWebContext *wctx = webkit_web_context_new();
-    webkit_web_context_set_cache_model(wctx, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+    WebKitWebContext *wctx = g_object_new(WEBKIT_TYPE_WEB_CONTEXT, "memory-pressure-settings", mps, NULL);
+    webkit_memory_pressure_settings_free(mps);
+    webkit_web_context_set_cache_model(wctx, WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER);
     WebKitSecurityManager *sm = webkit_web_context_get_security_manager(wctx);
     webkit_security_manager_register_uri_scheme_as_secure(sm, "folio");
     webkit_security_manager_register_uri_scheme_as_cors_enabled(sm, "folio");
@@ -711,17 +711,17 @@ int main(int argc, char **argv) {
         webkit_web_context_register_uri_scheme(wctx, "folio", on_folio_scheme, (gpointer)ui_root, NULL);
     }
 
-    WebKitSettings *wks = webkit_settings_new();
-    webkit_settings_set_hardware_acceleration_policy(wks, WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
-
     ShellCtx sctx = { .win = GTK_WINDOW(win), .wv = NULL };
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
-    webkit_user_content_manager_register_script_message_handler(ucm, "folioNative", NULL);
+    webkit_user_content_manager_register_script_message_handler(ucm, "folioNative");
     g_signal_connect(ucm, "script-message-received::folioNative", G_CALLBACK(on_native_msg), &sctx);
 
+    static const gchar *const allow_list[] = {
+        "http://127.0.0.1/*", "http://localhost/*", "folio://localhost/*", "tauri://localhost/*", "file:///*", NULL
+    };
     WebKitUserScript *script = webkit_user_script_new(
-        init_js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+        init_js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow_list, NULL);
     WebKitUserStyleSheet *idle_css = webkit_user_style_sheet_new(
         "html[data-window-focused=\"false\"] *,html[data-window-focused=\"false\"] *::before,html[data-window-focused=\"false\"] *::after{animation-play-state:paused !important;transition:none !important;caret-color:transparent !important;}",
         WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
@@ -732,31 +732,26 @@ int main(int argc, char **argv) {
 
     GtkWidget *wv = g_object_new(WEBKIT_TYPE_WEB_VIEW,
         "web-context", wctx,
-        "network-session", webkit_network_session_get_default(),
-        "settings", wks,
         "user-content-manager", ucm,
         NULL);
     sctx.wv = WEBKIT_WEB_VIEW(wv);
     g_object_unref(wctx);
-    g_object_unref(wks);
     g_object_unref(ucm);
 
-    GdkRGBA clear = { 0, 0, 0, 0 };
-    webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(wv), &clear);
+    WebKitSettings *wks = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
+    webkit_settings_set_hardware_acceleration_policy(wks, WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
 
-    GtkGesture *zoom = gtk_gesture_zoom_new();
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(zoom), GTK_PHASE_CAPTURE);
-    g_signal_connect(zoom, "begin", G_CALLBACK(on_zoom_begin), wv);
-    g_signal_connect(zoom, "scale-changed", G_CALLBACK(on_zoom_scale), wv);
-    gtk_widget_add_controller(wv, GTK_EVENT_CONTROLLER(zoom));
+    const GdkRGBA bg = rgba ? (GdkRGBA){ 0, 0, 0, 0 } : (GdkRGBA){ 0.078, 0.078, 0.078, 1 };
+    webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(wv), &bg);
 
     if (ipc_fd >= 0) {
         g_unix_fd_add(ipc_fd, G_IO_IN, on_ipc_accept, &sctx);
     }
 
     g_signal_connect(win, "notify::is-active", G_CALLBACK(on_win_active), wv);
+    g_signal_connect(wv, "event", G_CALLBACK(on_wv_event), NULL);
     g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
-    gtk_window_set_child(GTK_WINDOW(win), wv);
+    gtk_container_add(GTK_CONTAINER(win), wv);
 
     char default_url[96];
     if (ui_root && *ui_root) {
@@ -780,10 +775,9 @@ int main(int argc, char **argv) {
         snprintf(launch_url, sizeof(launch_url), "%s", base_url);
     }
     webkit_web_view_load_uri(WEBKIT_WEB_VIEW(wv), is_confined_shell_uri(launch_url) ? launch_url : default_url);
-    gtk_window_present(GTK_WINDOW(win));
+    gtk_widget_show_all(win);
     gtk_widget_grab_focus(wv);
-    g_main_loop_run(loop);
-    g_main_loop_unref(loop);
+    gtk_main();
 #else
     (void)argc; (void)argv;
 #endif

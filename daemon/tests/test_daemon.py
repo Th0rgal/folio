@@ -346,6 +346,7 @@ class HttpServerAndSseTest(unittest.TestCase):
             (ui_root / "math.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
 
             engine = FolioEngine(tmp_path / "state", tmp_path / "notes")
+            engine.start_background()
             token = "test-locald-token-0123456789abcdef0123456789abcdef"
             srv = ThreadingHTTPServer(("127.0.0.1", 0), create_http_handler(engine, 0, token, ui_root))
             port = srv.server_address[1]

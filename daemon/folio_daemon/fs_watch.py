@@ -63,6 +63,7 @@ class NativeDirectoryWatcher:
         *,
         ignored_dirs: frozenset[str] = frozenset(),
         recursive: bool = True,
+        debounce_sec: float = 0.065,
         fallback_interval_sec: float = 2.0,
         name: str = "folio-dir-watcher",
     ) -> None:
@@ -70,6 +71,7 @@ class NativeDirectoryWatcher:
         self._on_trigger = on_trigger
         self._ignored_dirs = ignored_dirs
         self._recursive = recursive
+        self._debounce_ms = max(10, int(debounce_sec * 1000))
         self._fallback_interval = fallback_interval_sec
         self._name = name
         self._stop = threading.Event()
@@ -213,7 +215,7 @@ class NativeDirectoryWatcher:
         pending_debounce = False
 
         while not self._stop.is_set():
-            timeout_ms = 65 if pending_debounce else None
+            timeout_ms = self._debounce_ms if pending_debounce else None
             try:
                 events = poller.poll(timeout_ms)
             except InterruptedError:

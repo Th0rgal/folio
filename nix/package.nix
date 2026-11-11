@@ -9,9 +9,9 @@
   fetchPnpmDeps,
   python3,
   pkg-config,
-  gtk4,
-  webkitgtk_6_0 ? null,
-  wrapGAppsHook4 ? null,
+  gtk3,
+  webkitgtk_4_1 ? null,
+  wrapGAppsHook3 ? null,
   makeWrapper,
   librsvg,
   libsecret ? null,
@@ -122,14 +122,14 @@ if stdenv.hostPlatform.isLinux then
 
     nativeBuildInputs = [
       pkg-config
-      wrapGAppsHook4
+      wrapGAppsHook3
       makeWrapper
       librsvg
     ];
 
     buildInputs = [
-      gtk4
-      webkitgtk_6_0
+      gtk3
+      webkitgtk_4_1
     ];
 
     dontWrapGApps = true;

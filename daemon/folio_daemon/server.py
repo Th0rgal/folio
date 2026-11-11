@@ -145,7 +145,6 @@ class FolioEngine:
                 self._omarchy_watch_roots,
                 self._on_omarchy_fs_change,
                 recursive=False,
-                debounce_sec=0.05,
                 fallback_interval_sec=1.5,
                 name="folio-theme-watcher",
             )
@@ -708,6 +707,9 @@ def create_http_handler(
                 req_body = json.loads(raw.decode("utf-8"))
                 cmd = str(req_body.get("command") or "")
                 cmd_args = req_body.get("args") or {}
+                if os.environ.get("FOLIO_DEBUG_RPC") == "1":
+                    sys.stderr.write(f"[folio-locald] rpc {cmd}\n")
+                    sys.stderr.flush()
                 result = engine.dispatch(cmd, cmd_args)
                 self._json_response(200, {"result": result})
             except Exception as exc:
@@ -846,8 +848,18 @@ def run_server() -> int:
     engine = FolioEngine(state_dir=state_dir, default_notes_dir=notes_dir)
     engine.start_background()
 
+    class QuietThreadingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, OSError)):
+                return
+            super().handle_error(request, client_address)
+
     handler_cls = create_http_handler(engine, port=port, expected_token=expected_token, ui_root=ui_root)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    server = QuietThreadingHTTPServer(("127.0.0.1", port), handler_cls)
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
