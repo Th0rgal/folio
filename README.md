@@ -1,4 +1,9 @@
-# Folio
+# Folio (Archived)
+
+> [!IMPORTANT]
+> **This legacy prototype is archived.** Its responsibilities have been superseded by two focused, zero-GTK native applications built on [`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui) (`LeanUI v2` + `LeanUI.Kit`):
+> - **[`Th0rgal/scribe`](https://github.com/Th0rgal/scribe)** — Native Vulkan `LeanUI.Kit` chrome + zero-copy WPE WebKit 2.54.3 DMA-BUF editorial canvas (`#FBFAF6` Warm Paper / `#131110` Warm Charcoal) for local Markdown notes, KaTeX mathematics, Mermaid diagrams, voice recordings, and Hindsight sync.
+> - **[`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos)** — Pure-GPU Wayland + Vulkan 1.3 `LeanUI.Kit` + `LeanUI.Kit.Media` sovereign photo library with Darkroom Lightbox, Shift/Cmd multi-photo batch actions, and Backblaze B2 / Immich sync.
 
 **Folio** is a fast, zero-Electron native desktop client for **local Markdown workspaces**, **offline KaTeX mathematics**, **Hindsight (`spark-memory`) knowledge hierarchies**, and **Orb-powered Knowledge Crawling & Note Editing** — built on the exact **Orb** architecture (`GTK4 + WebKitGTK 6.0` on Linux/Wayland, `AppKit + WKWebView` on macOS, and a hardened loopback `folio-locald` daemon).
 
